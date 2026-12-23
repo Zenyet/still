@@ -380,9 +380,15 @@ pub fn tray_template_rgba() -> (Vec<u8>, u32, u32) {
             }
             let alpha = ((coverage / 16.0).clamp(0.0, 1.0) * 255.0).round() as u8;
             let idx = ((py * size + px) * 4) as usize;
-            rgba[idx] = 0;
-            rgba[idx + 1] = 0;
-            rgba[idx + 2] = 0;
+            #[cfg(target_os = "macos")]
+            let (r, g, b) = (0_u8, 0_u8, 0_u8);
+            // Windows / Linux do not auto-invert template icons; use neutral silver-gray
+            // so the paused tray icon stays legible on both dark and light taskbars.
+            #[cfg(not(target_os = "macos"))]
+            let (r, g, b) = (168_u8, 178_u8, 190_u8);
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
             rgba[idx + 3] = alpha;
         }
     }

@@ -13,8 +13,12 @@ use crate::state::{CatBreed, TrayVisualKind};
 
 #[derive(Debug, Clone)]
 pub enum TrayCommand {
-    /// Physical pixel coordinates of the status bar icon's bottom-center on macOS.
-    TogglePopover { phys_x: f64, phys_y: f64 },
+    /// Physical pixel coordinates of the tray icon (center X, top Y, bottom Y).
+    TogglePopover {
+        phys_x: f64,
+        phys_top: f64,
+        phys_bottom: f64,
+    },
     OpenPopover,
     OpenSettings,
     RecordWater,
@@ -134,8 +138,13 @@ impl TrayController {
             } = event
             {
                 let phys_x = rect.position.x + rect.size.width as f64 * 0.5;
-                let phys_y = rect.position.y + rect.size.height as f64;
-                let _ = tx_click.send(TrayCommand::TogglePopover { phys_x, phys_y });
+                let phys_top = rect.position.y;
+                let phys_bottom = rect.position.y + rect.size.height as f64;
+                let _ = tx_click.send(TrayCommand::TogglePopover {
+                    phys_x,
+                    phys_top,
+                    phys_bottom,
+                });
                 waker_click.wake();
             }
         }));

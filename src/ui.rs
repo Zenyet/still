@@ -52,7 +52,7 @@ pub struct StillApp {
     ticker_started: bool,
 
     /// Physical pixel coordinates (bottom-center of clicked macOS status bar item).
-    popover_anchor_phys: Option<(f64, f64)>,
+    popover_anchor_phys: Option<(f64, f64, f64)>,
     popover_positioned: bool,
     popover_was_focused: bool,
     popover_opened_at: Instant,
@@ -239,11 +239,13 @@ impl StillApp {
         &mut self,
         app: &mut AppControl<'_>,
         toggle: bool,
-        anchor_phys: Option<(f64, f64)>,
+        anchor_phys: Option<(f64, f64, f64)>,
     ) {
         let win = Self::popover_window();
-        if let Some(a) = anchor_phys {
-            self.popover_anchor_phys = Some(a);
+        if let Some((px, pt, pb)) = anchor_phys {
+            if px != 0.0 || pt != 0.0 || pb != 0.0 {
+                self.popover_anchor_phys = Some((px, pt, pb));
+            }
         }
 
         if toggle {
@@ -319,7 +321,7 @@ impl StillApp {
             if focused {
                 self.popover_was_focused = true;
             } else if self.popover_was_focused
-                || self.popover_opened_at.elapsed() > Duration::from_millis(380)
+                || self.popover_opened_at.elapsed() > Duration::from_millis(500)
             {
                 self.popover_was_focused = false;
                 self.popover_last_hidden_at = Some(Instant::now());
@@ -329,7 +331,7 @@ impl StillApp {
         }
 
         if !self.popover_positioned {
-            if let Some((phys_x, phys_y)) = self.popover_anchor_phys {
+            if let Some((phys_x, phys_top, phys_bottom)) = self.popover_anchor_phys {
                 let monitors = ui.monitors();
                 let target_monitor = monitors
                     .iter()
@@ -337,23 +339,55 @@ impl StillApp {
                     .find(|m| {
                         let scale = m.scale.max(1.0) as f64;
                         let lx = (phys_x / scale) as f32;
-                        lx >= m.bounds.x && lx <= m.bounds.right()
+                        let ly = ((phys_top + phys_bottom) * 0.5 / scale) as f32;
+                        lx >= m.bounds.x
+                            && lx <= m.bounds.right()
+                            && ly >= m.bounds.y
+                            && ly <= m.bounds.y + m.bounds.h
+                    })
+                    .or_else(|| {
+                        monitors.iter().copied().find(|m| {
+                            let scale = m.scale.max(1.0) as f64;
+                            let lx = (phys_x / scale) as f32;
+                            lx >= m.bounds.x && lx <= m.bounds.right()
+                        })
                     })
                     .or_else(|| ui.window_monitor());
 
                 if let Some(monitor) = target_monitor {
                     let scale = monitor.scale.max(1.0) as f64;
                     let logical_x = (phys_x / scale) as f32;
-                    let logical_y = (phys_y / scale) as f32;
+                    let logical_top = (phys_top / scale) as f32;
+                    let logical_bottom = (phys_bottom / scale) as f32;
+                    let logical_center_y = (logical_top + logical_bottom) * 0.5;
                     let area = monitor.work_area;
-                    let raw_x = logical_x - POPOVER_W * 0.5;
-                    let clamped_x = raw_x.clamp(area.x + 8.0, area.right() - POPOVER_W - 8.0);
-                    let clamped_y = (logical_y + 6.0).max(area.y + 4.0);
+                    let area_bottom = area.y + area.h;
+                    let min_x = area.x + 8.0;
+                    let max_x = (area.right() - POPOVER_W - 8.0).max(min_x);
+                    let clamped_x = (logical_x - POPOVER_W * 0.5).clamp(min_x, max_x);
+
+                    let min_y = area.y + 4.0;
+                    let max_y = (area_bottom - POPOVER_H - 8.0).max(min_y);
+                    let is_bottom_tray = logical_center_y > monitor.bounds.y + monitor.bounds.h * 0.5
+                        || logical_bottom + 6.0 + POPOVER_H > area_bottom;
+                    let raw_y = if is_bottom_tray {
+                        // Windows taskbar / Linux bottom panel: anchor popover above the tray icon.
+                        (logical_top - POPOVER_H - 8.0).min(area_bottom - POPOVER_H - 8.0)
+                    } else {
+                        // macOS menu bar / Linux top panel: anchor popover below the tray icon.
+                        logical_bottom + 6.0
+                    };
+                    let clamped_y = raw_y.clamp(min_y, max_y);
                     ui.set_window_position(clamped_x, clamped_y);
                 }
             } else if let Some(monitor) = ui.window_monitor() {
                 let area = monitor.work_area;
-                ui.set_window_position(area.right() - POPOVER_W - 14.0, area.y + 8.0);
+                let x = (area.right() - POPOVER_W - 14.0).max(area.x + 8.0);
+                #[cfg(target_os = "windows")]
+                let y = (area.y + area.h - POPOVER_H - 12.0).max(area.y + 8.0);
+                #[cfg(not(target_os = "windows"))]
+                let y = area.y + 8.0;
+                ui.set_window_position(x, y);
             }
             self.popover_positioned = true;
         }
@@ -1323,7 +1357,11 @@ impl StillApp {
             ui.row().w_fill().items_center().gap(12).children(|ui| {
                 ui.icon(IconName::Bell).size(16).text_color(p.water);
                 ui.column().gap(2).children(|ui| {
-                    ui.text("右上角悬浮提醒")
+                    #[cfg(target_os = "windows")]
+                    let nudge_title = "右下角悬浮提醒";
+                    #[cfg(not(target_os = "windows"))]
+                    let nudge_title = "右上角悬浮提醒";
+                    ui.text(nudge_title)
                         .text_size(12.5)
                         .font_medium()
                         .text_color(p.text_primary);
@@ -1350,7 +1388,11 @@ impl StillApp {
                         .text_size(12.5)
                         .font_medium()
                         .text_color(p.text_primary);
-                    ui.text("播放 macOS 原生水滴与轻铃音效")
+                    #[cfg(target_os = "macos")]
+                    let sound_desc = "播放 macOS 原生水滴与轻铃音效";
+                    #[cfg(not(target_os = "macos"))]
+                    let sound_desc = "播放系统原生提示音效";
+                    ui.text(sound_desc)
                         .text_size(11.0)
                         .text_color(p.text_tertiary);
                 });
@@ -1369,7 +1411,13 @@ impl StillApp {
             ui.row().w_fill().items_center().gap(12).children(|ui| {
                 ui.icon(IconName::AlarmClock).size(16).text_color(p.water);
                 ui.column().gap(2).children(|ui| {
-                    ui.text("macOS 系统通知")
+                    #[cfg(target_os = "macos")]
+                    let notif_title = "macOS 系统通知";
+                    #[cfg(target_os = "windows")]
+                    let notif_title = "Windows 系统通知";
+                    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+                    let notif_title = "系统通知";
+                    ui.text(notif_title)
                         .text_size(12.5)
                         .font_medium()
                         .text_color(p.text_primary);
@@ -1436,7 +1484,12 @@ impl StillApp {
         if !self.nudge_positioned {
             if let Some(monitor) = ui.window_monitor() {
                 let area = monitor.work_area;
-                ui.set_window_position(area.right() - NUDGE_W - 16.0, area.y + 14.0);
+                let x = (area.right() - NUDGE_W - 16.0).max(area.x + 8.0);
+                #[cfg(target_os = "windows")]
+                let y = (area.y + area.h - NUDGE_H - 14.0).max(area.y + 14.0);
+                #[cfg(not(target_os = "windows"))]
+                let y = area.y + 14.0;
+                ui.set_window_position(x, y);
             }
             self.nudge_positioned = true;
         }
@@ -1761,8 +1814,12 @@ impl App for StillApp {
         }
         for cmd in commands {
             match cmd {
-                TrayCommand::TogglePopover { phys_x, phys_y } => {
-                    self.open_or_toggle_popover(app, true, Some((phys_x, phys_y)));
+                TrayCommand::TogglePopover {
+                    phys_x,
+                    phys_top,
+                    phys_bottom,
+                } => {
+                    self.open_or_toggle_popover(app, true, Some((phys_x, phys_top, phys_bottom)));
                 }
                 TrayCommand::OpenPopover => {
                     self.open_or_toggle_popover(app, false, None);

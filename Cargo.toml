@@ -1,6 +1,6 @@
 [package]
 name = "still"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 description = "Still — Minimalist macOS menu bar app for hydration and posture reminders, built with CPUI."
 
