@@ -1,0 +1,26 @@
+[package]
+name = "still"
+version = "0.1.0"
+edition = "2024"
+description = "Still — Minimalist macOS menu bar app for hydration and posture reminders, built with CPUI."
+
+[dependencies]
+cpui = "0.4.3"
+tray-icon = "0.28.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSAttributedString", "NSDictionary", "NSString"] }
+objc2-app-kit = { version = "0.3", features = ["NSAttributedString", "NSFont"] }
+
+[dev-dependencies]
+png = "0.17"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "z"
