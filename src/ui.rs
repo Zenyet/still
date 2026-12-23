@@ -1951,13 +1951,6 @@ fn hairline(ui: &mut Ui<'_>, color: Color) {
     });
 }
 
-fn vertical_hairline(ui: &mut Ui<'_>, color: Color) {
-    ui.canvas(1, Sizing::FILL).paint(move |painter| {
-        let (_, h) = painter.size();
-        painter.rect(Rect::new(0.0, 52.0, 1.0, (h - 76.0).max(0.0)), color);
-    });
-}
-
 fn solid_drop_icon(ui: &mut Ui<'_>, color: Color) {
     ui.canvas(12, 15).paint(move |p| {
         let mut drop = cpui::Path::new();
