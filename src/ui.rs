@@ -11,16 +11,19 @@ use crate::animations::{
 };
 use crate::assets::AppAssets;
 use crate::icons::{stand_icon, water_icon};
-use crate::macos::{play_gentle_sound, send_system_notification};
+use crate::macos::{
+    is_launch_at_login_enabled, play_gentle_sound, send_system_notification, set_launch_at_login,
+};
 use crate::state::{
-    ActiveNudge, AppearancePref, CatBreed, CupStyle, ReminderEngine, SciencePreset, format_countdown,
+    ActiveNudge, AppearancePref, CatBreed, CupStyle, EventKind, ReminderEngine, ScheduleMode,
+    SciencePreset, format_countdown,
 };
 use crate::theme::{Palette, dark_theme, light_theme};
 use crate::tray::{TrayCommand, TrayController};
 
 pub const POPOVER_W: f32 = 476.0;
 pub const POPOVER_H: f32 = 386.0;
-pub const SETTINGS_W: f32 = 436.0;
+pub const SETTINGS_W: f32 = 460.0;
 pub const SETTINGS_H: f32 = 548.0;
 pub const NUDGE_W: f32 = 384.0;
 pub const NUDGE_H: f32 = 104.0;
@@ -28,6 +31,8 @@ pub const NUDGE_H: f32 = 104.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Rhythm,
+    Schedule,
+    History,
     Appearance,
     Alerts,
 }
@@ -76,6 +81,7 @@ pub struct StillApp {
     popover_pressed_btn: Option<u8>,
     nudge_hot_btn: Option<u8>,
     nudge_pressed_btn: Option<u8>,
+    launch_at_login: bool,
 }
 
 impl StillApp {
@@ -106,6 +112,7 @@ impl StillApp {
             popover_pressed_btn: None,
             nudge_hot_btn: None,
             nudge_pressed_btn: None,
+            launch_at_login: is_launch_at_login_enabled(),
         }
     }
 
@@ -148,6 +155,7 @@ impl StillApp {
             popover_pressed_btn: None,
             nudge_hot_btn: None,
             nudge_pressed_btn: None,
+            launch_at_login: false,
         }
     }
 
@@ -450,6 +458,9 @@ impl StillApp {
 
         let water_pct = ((water_ml as f32 / goal_ml.max(1) as f32) * 100.0).round() as u32;
         let water_reached = water_ml >= goal_ml;
+        let sched = self.engine.schedule_status();
+        let sched_quiet = !sched.is_active();
+        let base_quiet = !self.engine.base_schedule_status().is_active();
 
         // Clean typographic accents (zero heavy pill fills on main popover)
         let mint_fg = if p.is_dark {
@@ -496,9 +507,8 @@ impl StillApp {
                         .items_center()
                         .justify_between()
                         .children(|ui| {
-                            // Top header: Blue droplet + 喝水 + Clear "下次 MM:SS" countdown
+                            // Top header: 喝水 + Clear "下次 MM:SS" countdown
                             ui.row().gap(7).items_center().children(|ui| {
-                                solid_drop_icon(ui, blue_accent);
                                 ui.text("喝水")
                                     .text_size(14.0)
                                     .font_semibold()
@@ -509,8 +519,12 @@ impl StillApp {
                                         ("已关闭".to_string(), p.text_tertiary, false)
                                     } else if self.engine.paused {
                                         ("已暂停".to_string(), p.text_tertiary, false)
+                                    } else if sched_quiet {
+                                        (sched.short_label().to_string(), p.text_tertiary, false)
                                     } else if self.engine.active_nudge == Some(ActiveNudge::Water) {
                                         ("该喝水了".to_string(), blue_accent, true)
+                                    } else if self.engine.is_water_goal_stopped() {
+                                        ("今日已达标".to_string(), mint_fg, true)
                                     } else {
                                         (
                                             format!("下次 {}", format_countdown(water_rem)),
@@ -682,9 +696,8 @@ impl StillApp {
                         .items_center()
                         .justify_between()
                         .children(|ui| {
-                            // Top header: Warm cat silhouette icon + 起身活动 + Clear "下次 MM:SS" countdown
+                            // Top header: 起身活动 + Clear "下次 MM:SS" countdown
                             ui.row().gap(7).items_center().children(|ui| {
-                                cat_header_icon(ui, gold_accent);
                                 ui.text("起身活动")
                                     .text_size(14.0)
                                     .font_semibold()
@@ -696,10 +709,14 @@ impl StillApp {
                                     ("已关闭".to_string(), p.text_tertiary, false)
                                 } else if self.engine.paused {
                                     ("已暂停".to_string(), p.text_tertiary, false)
+                                } else if sched_quiet {
+                                    (sched.short_label().to_string(), p.text_tertiary, false)
                                 } else if self.engine.active_nudge == Some(ActiveNudge::Stand) {
                                     ("该起身了".to_string(), gold_accent, true)
                                 } else if self.engine.active_nudge == Some(ActiveNudge::BreakDone) {
                                     ("可就坐".to_string(), mint_fg, true)
+                                } else if self.engine.is_stand_goal_stopped() {
+                                    ("今日已达标".to_string(), mint_fg, true)
                                 } else {
                                     (
                                         format!("下次 {}", format_countdown(stand_rem)),
@@ -773,6 +790,20 @@ impl StillApp {
                                     ui.text("远眺放松肩颈，倒计时结束提醒就坐")
                                         .text_size(11.5)
                                         .text_color(mint_fg);
+                                } else if self.engine.is_stand_goal_stopped() {
+                                    let done_sub = if stand_extra > 0 {
+                                        format!("多起身 {stand_extra} 次 · 次日恢复提醒")
+                                    } else {
+                                        "今日目标已完成 · 次日恢复提醒".to_string()
+                                    };
+                                    ui.text(done_sub)
+                                        .text_size(11.5)
+                                        .tabular_nums(true)
+                                        .text_color(p.text_secondary);
+                                } else if sched_quiet {
+                                    ui.text(sched.detail_label())
+                                        .text_size(11.5)
+                                        .text_color(p.text_tertiary);
                                 } else {
                                     ui.row().gap(5).items_center().children(|ui| {
                                         mini_chair_icon(ui, p.text_secondary);
@@ -828,6 +859,58 @@ impl StillApp {
                             }
                         });
                 });
+
+                // Top-left compact Schedule Mode pill (click to cycle Auto -> Custom -> AlwaysOn)
+                // plus optional same-day override pill when outside scheduled hours.
+                ui.row()
+                    .absolute()
+                    .top(12)
+                    .left(14)
+                    .gap(6)
+                    .items_center()
+                    .children(|ui| {
+                        let mode = self.engine.settings.schedule_mode;
+                        let mode_icon = match mode {
+                            ScheduleMode::Auto => IconName::Moon,
+                            ScheduleMode::Custom => IconName::Clock,
+                            ScheduleMode::AlwaysOn => IconName::Sun,
+                        };
+                        if ui
+                            .button(mode.label())
+                            .icon(mode_icon)
+                            .ghost()
+                            .small()
+                            .clicked()
+                        {
+                            self.engine.settings.schedule_mode = mode.next();
+                            if self.engine.is_schedule_active() {
+                                if self.engine.water_remaining().is_zero() {
+                                    self.engine.reset_water_timer();
+                                }
+                                if self.engine.stand_remaining().is_zero() {
+                                    self.engine.reset_stand_timer();
+                                }
+                            }
+                            self.engine.save();
+                        }
+
+                        if base_quiet && self.preview_override.is_none() {
+                            let overridden = self.engine.is_schedule_overridden_today();
+                            let label = if overridden {
+                                "已临时开启"
+                            } else {
+                                "临时开启"
+                            };
+                            let btn = if overridden {
+                                ui.button(label).icon(IconName::Check).primary().small()
+                            } else {
+                                ui.button(label).icon(IconName::Play).ghost().small()
+                            };
+                            if btn.clicked() {
+                                self.engine.toggle_schedule_override_today();
+                            }
+                        }
+                    });
 
                 // Refined circular top-right utility buttons (Pause/Play + Bespoke Gear SVG)
                 ui.row()
@@ -889,6 +972,8 @@ impl StillApp {
         let pad_right = insets.right.max(16.0);
 
         let mut changed = false;
+        let was_water_stopped = self.engine.is_water_goal_stopped();
+        let was_stand_stopped = self.engine.is_stand_goal_stopped();
 
         ui.column().fill().bg(p.bg).children(|ui| {
             // ── Native Traffic-Light Integrated Title Bar ──
@@ -917,6 +1002,8 @@ impl StillApp {
                 .children(|ui| {
                     let tabs = [
                         (SettingsTab::Rhythm, IconName::Clock, "节律"),
+                        (SettingsTab::Schedule, IconName::Calendar, "计划"),
+                        (SettingsTab::History, IconName::Heart, "足迹"),
                         (SettingsTab::Appearance, IconName::Sun, "外观"),
                         (SettingsTab::Alerts, IconName::Bell, "提醒"),
                     ];
@@ -948,6 +1035,12 @@ impl StillApp {
                 match self.settings_tab {
                     SettingsTab::Rhythm => {
                         changed |= self.ui_settings_tab_rhythm(ui, p);
+                    }
+                    SettingsTab::Schedule => {
+                        changed |= self.ui_settings_tab_schedule(ui, p);
+                    }
+                    SettingsTab::History => {
+                        self.ui_settings_tab_history(ui, p);
                     }
                     SettingsTab::Appearance => {
                         changed |= self.ui_settings_tab_appearance(ui, p);
@@ -1001,6 +1094,18 @@ impl StillApp {
         });
 
         if changed {
+            if was_water_stopped
+                && self.engine.is_water_timer_active()
+                && self.engine.water_remaining().is_zero()
+            {
+                self.engine.reset_water_timer();
+            }
+            if was_stand_stopped
+                && self.engine.is_stand_timer_active()
+                && self.engine.stand_remaining().is_zero()
+            {
+                self.engine.reset_stand_timer();
+            }
             self.engine.save();
         }
     }
@@ -1189,6 +1294,601 @@ impl StillApp {
         changed
     }
 
+    fn ui_settings_tab_schedule(&mut self, ui: &mut Ui<'_>, p: Palette) -> bool {
+        let mut changed = false;
+
+        // 1. Schedule Mode Segmented Selector
+        ui.column().w_fill().gap(8).children(|ui| {
+            ui.text("计划模式")
+                .text_size(12.5)
+                .font_semibold()
+                .text_color(p.text_primary);
+
+            let mode_icons = [
+                (ScheduleMode::Auto, IconName::Moon),
+                (ScheduleMode::Custom, IconName::Clock),
+                (ScheduleMode::AlwaysOn, IconName::Sun),
+            ];
+            ui.row()
+                .w_fill()
+                .p(3)
+                .gap(3)
+                .bg(p.surface_hover)
+                .rounded(14)
+                .children(|ui| {
+                    for (mode, icon) in mode_icons {
+                        let active = self.engine.settings.schedule_mode == mode;
+                        let btn = if active {
+                            ui.button(mode.label()).icon(icon).primary().small().w_fill()
+                        } else {
+                            ui.button(mode.label()).icon(icon).ghost().small().w_fill()
+                        };
+                        if btn.clicked() && !active {
+                            self.engine.settings.schedule_mode = mode;
+                            changed = true;
+                        }
+                    }
+                });
+
+            ui.text(self.engine.settings.schedule_mode.description())
+                .text_size(11.0)
+                .line_height(15.5)
+                .text_color(p.text_tertiary);
+        });
+
+        hairline(ui, p.divider);
+
+        // 2. Mode-specific configuration
+        match self.engine.settings.schedule_mode {
+            ScheduleMode::Auto => {
+                ui.column()
+                    .w_fill()
+                    .p(12)
+                    .gap(8)
+                    .bg(p.surface)
+                    .border(1, p.border)
+                    .rounded(12)
+                    .children(|ui| {
+                        ui.row().w_fill().items_center().children(|ui| {
+                            ui.text("自动活跃时段")
+                                .text_size(12.0)
+                                .text_color(p.text_secondary);
+                            ui.spacer();
+                            ui.text("08:00 – 24:00")
+                                .text_size(12.0)
+                                .font_semibold()
+                                .tabular_nums(true)
+                                .text_color(p.text_primary);
+                        });
+                        hairline(ui, p.divider);
+                        ui.row().w_fill().items_center().children(|ui| {
+                            ui.text("夜间自动停止")
+                                .text_size(12.0)
+                                .text_color(p.text_secondary);
+                            ui.spacer();
+                            ui.text("00:00 清零并休眠")
+                                .text_size(12.0)
+                                .font_medium()
+                                .text_color(p.text_primary);
+                        });
+                    });
+            }
+            ScheduleMode::Custom => {
+                // Workdays selector (Mon..Sun)
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.text("工作日")
+                            .text_size(12.5)
+                            .font_semibold()
+                            .text_color(p.text_primary);
+                        ui.spacer();
+                        if ui.button("周一至周五").ghost().small().clicked() {
+                            self.engine.settings.workdays =
+                                [true, true, true, true, true, false, false];
+                            changed = true;
+                        }
+                        if ui.button("每天").ghost().small().clicked() {
+                            self.engine.settings.workdays = [true; 7];
+                            changed = true;
+                        }
+                    });
+
+                    let day_labels = ["一", "二", "三", "四", "五", "六", "日"];
+                    ui.row().w_fill().gap(5).children(|ui| {
+                        for (i, label) in day_labels.iter().enumerate() {
+                            let on = self.engine.settings.workdays[i];
+                            let btn = if on {
+                                ui.button(*label).primary().small().w_fill()
+                            } else {
+                                ui.button(*label).ghost().small().w_fill()
+                            };
+                            if btn.clicked() {
+                                self.engine.settings.workdays[i] = !on;
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+
+                hairline(ui, p.divider);
+
+                // Work start / end time selects (30-min steps)
+                let start_opts: Vec<(u16, String)> = (12..=26)
+                    .map(|half| {
+                        let m = half * 30;
+                        (m, format_hm(m))
+                    })
+                    .collect();
+                let end_opts: Vec<(u16, String)> = (28..=48)
+                    .map(|half| {
+                        let m = half * 30;
+                        (m, format_hm(m))
+                    })
+                    .collect();
+
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.row().w_fill().items_center().gap(10).children(|ui| {
+                        ui.text("上班时间")
+                            .text_size(12.5)
+                            .text_color(p.text_primary);
+                        ui.spacer();
+                        if ui
+                            .select(&mut self.engine.settings.work_start_mins, &start_opts)
+                            .small()
+                            .w(118)
+                            .changed()
+                        {
+                            if self.engine.settings.work_end_mins
+                                <= self.engine.settings.work_start_mins
+                            {
+                                self.engine.settings.work_end_mins =
+                                    (self.engine.settings.work_start_mins + 60).min(24 * 60);
+                            }
+                            changed = true;
+                        }
+                    });
+
+                    ui.row().w_fill().items_center().gap(10).children(|ui| {
+                        ui.text("下班时间")
+                            .text_size(12.5)
+                            .text_color(p.text_primary);
+                        ui.spacer();
+                        if ui
+                            .select(&mut self.engine.settings.work_end_mins, &end_opts)
+                            .small()
+                            .w(118)
+                            .changed()
+                        {
+                            if self.engine.settings.work_end_mins
+                                <= self.engine.settings.work_start_mins
+                            {
+                                self.engine.settings.work_start_mins =
+                                    self.engine.settings.work_end_mins.saturating_sub(60);
+                            }
+                            changed = true;
+                        }
+                    });
+                });
+
+                hairline(ui, p.divider);
+
+                // Optional Lunch Break Quiet Window
+                let lunch_start_opts: Vec<(u16, String)> = (22..=28)
+                    .map(|half| (half * 30, format_hm(half * 30)))
+                    .collect();
+                let lunch_end_opts: Vec<(u16, String)> = (24..=31)
+                    .map(|half| (half * 30, format_hm(half * 30)))
+                    .collect();
+
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.text("午休免打扰")
+                            .text_size(12.5)
+                            .font_medium()
+                            .text_color(p.text_primary);
+                        ui.spacer();
+                        if ui
+                            .switch(&mut self.engine.settings.lunch_break_enabled, "")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+
+                    if self.engine.settings.lunch_break_enabled {
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            ui.text("免打扰时段")
+                                .text_size(11.5)
+                                .text_color(p.text_secondary);
+                            ui.spacer();
+                            if ui
+                                .select(
+                                    &mut self.engine.settings.lunch_start_mins,
+                                    &lunch_start_opts,
+                                )
+                                .small()
+                                .w(88)
+                                .changed()
+                            {
+                                if self.engine.settings.lunch_end_mins
+                                    <= self.engine.settings.lunch_start_mins
+                                {
+                                    self.engine.settings.lunch_end_mins =
+                                        (self.engine.settings.lunch_start_mins + 30).min(15 * 60 + 30);
+                                }
+                                changed = true;
+                            }
+                            ui.text("–").text_size(12.0).text_color(p.text_tertiary);
+                            if ui
+                                .select(
+                                    &mut self.engine.settings.lunch_end_mins,
+                                    &lunch_end_opts,
+                                )
+                                .small()
+                                .w(88)
+                                .changed()
+                            {
+                                if self.engine.settings.lunch_end_mins
+                                    <= self.engine.settings.lunch_start_mins
+                                {
+                                    self.engine.settings.lunch_start_mins =
+                                        self.engine.settings.lunch_end_mins.saturating_sub(30);
+                                }
+                                changed = true;
+                            }
+                        });
+                    }
+                });
+
+                // Smart water interval suggestion based on effective work hours
+                if let Some(rec) = self.engine.settings.recommended_water_interval_mins() {
+                    let hrs = self.engine.settings.custom_work_minutes() as f32 / 60.0;
+                    ui.row()
+                        .w_fill()
+                        .px(10)
+                        .py(7)
+                        .gap(8)
+                        .items_center()
+                        .bg(p.surface)
+                        .border(1, p.border)
+                        .rounded(10)
+                        .children(|ui| {
+                            ui.text(format!(
+                                "有效工作 {hrs:.1} 小时 · 建议每 {rec} 分钟喝一杯"
+                            ))
+                            .text_size(11.0)
+                            .tabular_nums(true)
+                            .text_color(p.text_secondary);
+                            ui.spacer();
+                            if self.engine.settings.water_interval_mins != rec
+                                && ui.button("套用").ghost().small().clicked()
+                            {
+                                self.engine.settings.water_interval_mins = rec;
+                                self.custom_modes[0] = false;
+                                changed = true;
+                            }
+                        });
+                }
+            }
+            ScheduleMode::AlwaysOn => {
+                ui.column()
+                    .w_fill()
+                    .p(12)
+                    .gap(6)
+                    .bg(p.surface)
+                    .border(1, p.border)
+                    .rounded(12)
+                    .children(|ui| {
+                        ui.text("全天候持续提醒")
+                            .text_size(12.0)
+                            .font_semibold()
+                            .text_color(p.text_primary);
+                        ui.text("适合自由职业或倒班作息。建议在「提醒」页开启「达标后停止今日提醒」，喝满今日水量或完成起身次数后自动安静下来。")
+                            .text_size(11.0)
+                            .line_height(15.5)
+                            .text_color(p.text_tertiary);
+                    });
+            }
+        }
+
+        // 3. Same-day temporary override row when currently outside scheduled hours
+        let base_status = self.engine.base_schedule_status();
+        if !base_status.is_active() {
+            let overridden = self.engine.is_schedule_overridden_today();
+            ui.row()
+                .w_fill()
+                .px(10)
+                .py(7)
+                .items_center()
+                .bg(p.surface)
+                .border(1, p.border)
+                .rounded(10)
+                .children(|ui| {
+                    let status_text = if overridden {
+                        "当前已临时开启今日计划（00:00 自动恢复原计划）"
+                    } else {
+                        base_status.detail_label()
+                    };
+                    ui.text(status_text)
+                        .text_size(11.0)
+                        .text_color(p.text_secondary);
+                    ui.spacer();
+                    let btn_label = if overridden { "取消临时" } else { "今日临时开启" };
+                    if ui.button(btn_label).ghost().small().clicked() {
+                        self.engine.toggle_schedule_override_today();
+                    }
+                });
+        }
+
+        changed
+    }
+
+    fn ui_settings_tab_history(&mut self, ui: &mut Ui<'_>, p: Palette) {
+        let days = self.engine.recent_7_days();
+        let streak = self.engine.active_streak_days();
+        let water_done_days = days.iter().filter(|d| d.water_done).count();
+        let stand_done_days = days.iter().filter(|d| d.stand_done).count();
+
+        let blue_col = if p.is_dark {
+            Color::hex(0x0A84FF)
+        } else {
+            Color::hex(0x007AFF)
+        };
+        let gold_col = if p.is_dark {
+            Color::hex(0xE2AA63)
+        } else {
+            Color::hex(0xC2843C)
+        };
+        let mint_col = if p.is_dark {
+            Color::hex(0x4CD972)
+        } else {
+            Color::hex(0x1E874B)
+        };
+        let track_col = if p.is_dark {
+            Color::hex(0x2B2B2E)
+        } else {
+            Color::hex(0xE9EBEF)
+        };
+
+        // 1. Calm 2-column summary strip (Streak + 7-day completion counts)
+        ui.row().w_fill().gap(10).children(|ui| {
+            ui.column()
+                .w_fill()
+                .p(12)
+                .gap(4)
+                .bg(p.surface)
+                .border(1, p.border)
+                .rounded(12)
+                .children(|ui| {
+                    ui.text("连续达标")
+                        .text_size(11.0)
+                        .text_color(p.text_tertiary);
+                    ui.row().gap(4).items_baseline().children(|ui| {
+                        ui.text(format!("{streak}"))
+                            .text_size(22.0)
+                            .font_bold()
+                            .tabular_nums(true)
+                            .text_color(if streak > 0 { mint_col } else { p.text_primary });
+                        ui.text("天")
+                            .text_size(12.0)
+                            .text_color(p.text_secondary);
+                    });
+                });
+
+            ui.column()
+                .w_fill()
+                .p(12)
+                .gap(4)
+                .bg(p.surface)
+                .border(1, p.border)
+                .rounded(12)
+                .children(|ui| {
+                    ui.text("近 7 日达标")
+                        .text_size(11.0)
+                        .text_color(p.text_tertiary);
+                    ui.row().gap(12).items_baseline().children(|ui| {
+                        ui.row().gap(4).items_baseline().children(|ui| {
+                            ui.text(format!("{water_done_days}/7"))
+                                .text_size(16.0)
+                                .font_bold()
+                                .tabular_nums(true)
+                                .text_color(blue_col);
+                            ui.text("喝水")
+                                .text_size(11.0)
+                                .text_color(p.text_secondary);
+                        });
+                        ui.row().gap(4).items_baseline().children(|ui| {
+                            ui.text(format!("{stand_done_days}/7"))
+                                .text_size(16.0)
+                                .font_bold()
+                                .tabular_nums(true)
+                                .text_color(gold_col);
+                            ui.text("起身")
+                                .text_size(11.0)
+                                .text_color(p.text_secondary);
+                        });
+                    });
+                });
+        });
+
+        // 2. 7-Day Dual-Track Minimal Bar Matrix
+        ui.column()
+            .w_fill()
+            .p(12)
+            .gap(10)
+            .bg(p.surface)
+            .border(1, p.border)
+            .rounded(12)
+            .children(|ui| {
+                ui.row().w_fill().items_center().children(|ui| {
+                    ui.text("本周节律")
+                        .text_size(12.0)
+                        .font_semibold()
+                        .text_color(p.text_primary);
+                    ui.spacer();
+                    ui.row().gap(10).items_center().children(|ui| {
+                        ui.row().gap(4).items_center().children(|ui| {
+                            ui.canvas(7, 7).paint(move |painter| {
+                                painter.rounded(Rect::new(0.0, 0.0, 7.0, 7.0), 3.5, blue_col);
+                            });
+                            ui.text("喝水").text_size(10.5).text_color(p.text_tertiary);
+                        });
+                        ui.row().gap(4).items_center().children(|ui| {
+                            ui.canvas(7, 7).paint(move |painter| {
+                                painter.rounded(Rect::new(0.0, 0.0, 7.0, 7.0), 3.5, gold_col);
+                            });
+                            ui.text("起身").text_size(10.5).text_color(p.text_tertiary);
+                        });
+                    });
+                });
+
+                let bar_data: Vec<(f32, f32, bool, bool)> = days
+                    .iter()
+                    .map(|d| (d.water_ratio, d.stand_ratio, d.water_done, d.stand_done))
+                    .collect();
+
+                ui.canvas(Sizing::FILL, 78).paint(move |painter| {
+                    let (w, h) = painter.size();
+                    let col_w = w / 7.0;
+                    let max_bar_h = h - 14.0;
+                    let bar_w = 10.0_f32;
+                    let pair_gap = 4.0_f32;
+
+                    for (i, &(wr, sr, wd, sd)) in bar_data.iter().enumerate() {
+                        let cx = col_w * (i as f32 + 0.5);
+                        let x_water = cx - pair_gap * 0.5 - bar_w;
+                        let x_stand = cx + pair_gap * 0.5;
+                        let top_y = 10.0;
+
+                        // Background tracks
+                        painter.rounded(
+                            Rect::new(x_water, top_y, bar_w, max_bar_h),
+                            5.0,
+                            track_col,
+                        );
+                        painter.rounded(
+                            Rect::new(x_stand, top_y, bar_w, max_bar_h),
+                            5.0,
+                            track_col,
+                        );
+
+                        // Filled water bar
+                        if wr > 0.01 {
+                            let bh = (max_bar_h * wr).max(8.0);
+                            let by = top_y + max_bar_h - bh;
+                            painter.rounded(
+                                Rect::new(x_water, by, bar_w, bh),
+                                5.0,
+                                if wd { blue_col } else { blue_col.alpha(0.65) },
+                            );
+                        }
+                        // Filled stand bar
+                        if sr > 0.01 {
+                            let bh = (max_bar_h * sr).max(8.0);
+                            let by = top_y + max_bar_h - bh;
+                            painter.rounded(
+                                Rect::new(x_stand, by, bar_w, bh),
+                                5.0,
+                                if sd { gold_col } else { gold_col.alpha(0.65) },
+                            );
+                        }
+
+                        // Subtle completion dot above column when both goals reached
+                        if wd && sd {
+                            painter.rounded(
+                                Rect::new(cx - 2.5, 1.0, 5.0, 5.0),
+                                2.5,
+                                mint_col,
+                            );
+                        }
+                    }
+                });
+
+                ui.row().w_fill().children(|ui| {
+                    for d in &days {
+                        ui.row().w_fill().justify_center().children(|ui| {
+                            let mut lbl = ui.text(d.label).text_size(11.0).text_color(if d.is_today {
+                                p.text_primary
+                            } else {
+                                p.text_tertiary
+                            });
+                            if d.is_today {
+                                lbl = lbl.font_semibold();
+                            }
+                            let _ = lbl;
+                        });
+                    }
+                });
+            });
+
+        // 3. Today's recent activity timeline (latest 5 entries)
+        ui.column().w_fill().gap(6).children(|ui| {
+            ui.row().w_fill().items_center().children(|ui| {
+                ui.text("今日记录")
+                    .text_size(12.0)
+                    .font_semibold()
+                    .text_color(p.text_primary);
+                ui.spacer();
+                ui.text(format!(
+                    "{} 杯水 · {} 次起身",
+                    self.engine.daily.water_cups, self.engine.daily.stand_count
+                ))
+                .text_size(11.0)
+                .tabular_nums(true)
+                .text_color(p.text_tertiary);
+            });
+
+            if self.engine.daily.events.is_empty() {
+                ui.row()
+                    .w_fill()
+                    .py(18)
+                    .justify_center()
+                    .bg(p.surface)
+                    .border(1, p.border)
+                    .rounded(12)
+                    .children(|ui| {
+                        ui.text("今天还没有记录，喝口水或起身活动一下吧")
+                            .text_size(11.5)
+                            .text_color(p.text_tertiary);
+                    });
+            } else {
+                ui.column()
+                    .w_fill()
+                    .px(12)
+                    .py(8)
+                    .gap(6)
+                    .bg(p.surface)
+                    .border(1, p.border)
+                    .rounded(12)
+                    .children(|ui| {
+                        for ev in self.engine.daily.events.iter().rev().take(5) {
+                            let dot_col = match ev.kind {
+                                EventKind::Water => blue_col,
+                                EventKind::Stand => gold_col,
+                            };
+                            let desc = match ev.kind {
+                                EventKind::Water => format!("喝水 +{} ml", ev.value),
+                                EventKind::Stand => format!("起身活动 {} 分钟", ev.value),
+                            };
+                            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                ui.canvas(6, 6).paint(move |painter| {
+                                    painter.rounded(Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, dot_col);
+                                });
+                                ui.text(format_hm(ev.minute_of_day))
+                                    .text_size(11.5)
+                                    .tabular_nums(true)
+                                    .text_color(p.text_tertiary);
+                                ui.text(desc)
+                                    .text_size(11.5)
+                                    .text_color(p.text_primary);
+                                ui.spacer();
+                            });
+                        }
+                    });
+            }
+        });
+    }
+
     fn ui_settings_tab_appearance(&mut self, ui: &mut Ui<'_>, p: Palette) -> bool {
         let mut changed = false;
 
@@ -1352,7 +2052,7 @@ impl StillApp {
     fn ui_settings_tab_alerts(&mut self, ui: &mut Ui<'_>, p: Palette) -> bool {
         let mut changed = false;
 
-        ui.column().w_fill().gap(12).children(|ui| {
+        ui.column().w_fill().gap(9).children(|ui| {
             // Row 1: Floating nudge
             ui.row().w_fill().items_center().gap(12).children(|ui| {
                 ui.icon(IconName::Bell).size(16).text_color(p.water);
@@ -1431,6 +2131,88 @@ impl StillApp {
                     .changed()
                 {
                     changed = true;
+                }
+            });
+
+            hairline(ui, p.divider);
+
+            // Row 4: Stop reminders once today's goal is reached
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                ui.icon(IconName::Check).size(16).text_color(p.water);
+                ui.column().gap(2).children(|ui| {
+                    ui.text("达标后停止今日提醒")
+                        .text_size(12.5)
+                        .font_medium()
+                        .text_color(p.text_primary);
+                    ui.text("完成今日喝水或起身目标后停止对应倒计时，次日恢复")
+                        .text_size(11.0)
+                        .text_color(p.text_tertiary);
+                });
+                ui.spacer();
+                if ui
+                    .switch(&mut self.engine.settings.stop_when_goal_reached, "")
+                    .changed()
+                {
+                    // If user re-enables reminders after goal was already reached, reset overdue timers
+                    // so a stale reminder doesn't fire immediately.
+                    if !self.engine.settings.stop_when_goal_reached {
+                        if self.engine.is_water_goal_reached()
+                            && self.engine.water_remaining().is_zero()
+                        {
+                            self.engine.reset_water_timer();
+                        }
+                        if self.engine.is_stand_goal_reached()
+                            && self.engine.stand_remaining().is_zero()
+                        {
+                            self.engine.reset_stand_timer();
+                        }
+                    }
+                    changed = true;
+                }
+            });
+
+            hairline(ui, p.divider);
+
+            // Row 5: Idle / Lock-screen auto-reset for sitting timer
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                ui.icon(IconName::Monitor).size(16).text_color(p.water);
+                ui.column().gap(2).children(|ui| {
+                    ui.text("离开自动重置久坐")
+                        .text_size(12.5)
+                        .font_medium()
+                        .text_color(p.text_primary);
+                    ui.text("锁屏或离开电脑超 5 分钟，回来自动重置久坐计时")
+                        .text_size(11.0)
+                        .text_color(p.text_tertiary);
+                });
+                ui.spacer();
+                if ui
+                    .switch(&mut self.engine.settings.idle_reset_stand, "")
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+
+            hairline(ui, p.divider);
+
+            // Row 6: Launch at OS login (macOS LaunchAgents / Windows Registry / Linux autostart)
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                ui.icon(IconName::Power).size(16).text_color(p.water);
+                ui.column().gap(2).children(|ui| {
+                    ui.text("开机自动启动")
+                        .text_size(12.5)
+                        .font_medium()
+                        .text_color(p.text_primary);
+                    ui.text("登录系统后自动在后台安静运行")
+                        .text_size(11.0)
+                        .text_color(p.text_tertiary);
+                });
+                ui.spacer();
+                if ui.switch(&mut self.launch_at_login, "").changed()
+                    && set_launch_at_login(self.launch_at_login).is_err()
+                {
+                    self.launch_at_login = is_launch_at_login_enabled();
                 }
             });
         });
@@ -1722,6 +2504,14 @@ impl StillApp {
 
         self.nudge_hot_btn = next_nudge_hot;
         self.nudge_pressed_btn = next_nudge_pressed;
+
+        if self.preview_override.is_none()
+            && (kind == ActiveNudge::Water
+                || next_nudge_hot != prev_nudge_hot
+                || next_nudge_pressed != prev_nudge_pressed)
+        {
+            ui.request_repaint();
+        }
     }
 }
 
@@ -2001,40 +2791,16 @@ fn smart_select_or_custom(
     changed
 }
 
+fn format_hm(mins: u16) -> String {
+    let h = mins / 60;
+    let m = mins % 60;
+    format!("{h:02}:{m:02}")
+}
+
 fn hairline(ui: &mut Ui<'_>, color: Color) {
     ui.canvas(Sizing::FILL, 1).paint(move |painter| {
         let (w, _) = painter.size();
         painter.rect(Rect::new(0.0, 0.0, w, 1.0), color);
-    });
-}
-
-fn solid_drop_icon(ui: &mut Ui<'_>, color: Color) {
-    ui.canvas(12, 15).paint(move |p| {
-        let mut drop = cpui::Path::new();
-        drop.move_to(6.0, 1.0);
-        drop.cubic_to(6.0, 1.0, 11.0, 6.8, 11.0, 9.8);
-        drop.cubic_to(11.0, 12.6, 8.76, 14.5, 6.0, 14.5);
-        drop.cubic_to(3.24, 14.5, 1.0, 12.6, 1.0, 9.8);
-        drop.cubic_to(1.0, 6.8, 6.0, 1.0, 6.0, 1.0);
-        drop.close();
-        p.fill_path(&drop, cpui::FillRule::NonZero, color);
-    });
-}
-
-fn cat_header_icon(ui: &mut Ui<'_>, color: Color) {
-    ui.canvas(15, 15).paint(move |p| {
-        let mut head = cpui::Path::new();
-        // Crisp minimalist cat head with pointed ears
-        head.move_to(2.4, 7.6);
-        head.line_to(2.8, 2.2);
-        head.line_to(5.8, 4.6);
-        head.cubic_to(6.8, 4.3, 8.2, 4.3, 9.2, 4.6);
-        head.line_to(12.2, 2.2);
-        head.line_to(12.6, 7.6);
-        head.cubic_to(12.8, 11.4, 10.6, 13.5, 7.5, 13.5);
-        head.cubic_to(4.4, 13.5, 2.2, 11.4, 2.4, 7.6);
-        head.close();
-        p.fill_path(&head, cpui::FillRule::NonZero, color);
     });
 }
 

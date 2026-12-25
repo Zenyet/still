@@ -73,7 +73,7 @@ cargo run --example render_qa
 
 ## 自动发布（GitHub Actions）
 
-仓库已内置 [`.github/workflows/release.yml`](.github/workflows/release.yml)，推送 `v*` 标签（例如 `git tag v0.0.2 && git push origin v0.0.2`）或在 GitHub Actions 页面手动触发 `Release` 工作流，即可自动编译并发布 macOS、Windows、Linux 三大平台安装包到 GitHub Releases。
+仓库已内置 [`.github/workflows/release.yml`](.github/workflows/release.yml)，推送 `v*` 标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）或在 GitHub Actions 页面手动触发 `Release` 工作流，即可自动编译并发布 macOS、Windows、Linux 三大平台安装包到 GitHub Releases。
 
 ---
 

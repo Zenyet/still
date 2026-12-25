@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrono::{Local, Timelike};
+use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, Timelike};
 use cpui::Appearance;
 use serde::{Deserialize, Serialize};
 
@@ -241,6 +241,108 @@ fn default_stand_goal() -> u32 {
     8
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_work_start_mins() -> u16 {
+    9 * 60
+}
+
+fn default_work_end_mins() -> u16 {
+    18 * 60 + 30
+}
+
+fn default_workdays() -> [bool; 7] {
+    [true, true, true, true, true, false, false]
+}
+
+fn default_lunch_start_mins() -> u16 {
+    12 * 60
+}
+
+fn default_lunch_end_mins() -> u16 {
+    13 * 60 + 30
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleMode {
+    /// Active 08:00–24:00; automatically stops at 00:00 and resumes at 08:00.
+    #[default]
+    Auto,
+    /// Custom work hours, active weekdays (Mon–Sun), and optional lunch quiet window.
+    Custom,
+    /// Always active 24/7 unless manually paused or daily goal is reached.
+    AlwaysOn,
+}
+
+impl ScheduleMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Custom, Self::AlwaysOn];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Custom,
+            Self::Custom => Self::AlwaysOn,
+            Self::AlwaysOn => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::Custom => "上下班",
+            Self::AlwaysOn => "全天候",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Auto => "每天 08:00 自动开启，到 00:00 自动停止今日计划并进入夜间休眠。",
+            Self::Custom => "仅在设定的工作日与上下班时段提醒，下班、周末与 00:00 后自动静默。",
+            Self::AlwaysOn => "全天 24 小时运行，仅由手动暂停或「达标后停止今日提醒」控制。",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleStatus {
+    Active,
+    NightSleep,
+    RestDay,
+    BeforeWork,
+    LunchBreak,
+    AfterWork,
+}
+
+impl ScheduleStatus {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Active => "",
+            Self::NightSleep => "休眠中",
+            Self::RestDay => "休息日",
+            Self::BeforeWork => "未上班",
+            Self::LunchBreak => "午休中",
+            Self::AfterWork => "已下班",
+        }
+    }
+
+    pub fn detail_label(self) -> &'static str {
+        match self {
+            Self::Active => "",
+            Self::NightSleep => "00:00 已自动停止 · 08:00 恢复",
+            Self::RestDay => "今日为非工作日 · 好好休息",
+            Self::BeforeWork => "尚未到上班时间 · 稍后开启",
+            Self::LunchBreak => "午休免打扰时段 · 暂停提醒",
+            Self::AfterWork => "已到下班时间 · 明日恢复",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub water_enabled: bool,
@@ -261,6 +363,26 @@ pub struct Settings {
     pub floating_nudge: bool,
     pub system_notification: bool,
     pub sound_enabled: bool,
+    #[serde(default = "default_true")]
+    pub stop_when_goal_reached: bool,
+    #[serde(default = "default_true")]
+    pub idle_reset_stand: bool,
+
+    #[serde(default)]
+    pub schedule_mode: ScheduleMode,
+    #[serde(default = "default_work_start_mins")]
+    pub work_start_mins: u16,
+    #[serde(default = "default_work_end_mins")]
+    pub work_end_mins: u16,
+    #[serde(default = "default_workdays")]
+    pub workdays: [bool; 7],
+    #[serde(default)]
+    pub lunch_break_enabled: bool,
+    #[serde(default = "default_lunch_start_mins")]
+    pub lunch_start_mins: u16,
+    #[serde(default = "default_lunch_end_mins")]
+    pub lunch_end_mins: u16,
+
     pub appearance: AppearancePref,
 }
 
@@ -280,8 +402,44 @@ impl Default for Settings {
             floating_nudge: true,
             system_notification: false,
             sound_enabled: true,
+            stop_when_goal_reached: true,
+            idle_reset_stand: true,
+            schedule_mode: ScheduleMode::Auto,
+            work_start_mins: default_work_start_mins(),
+            work_end_mins: default_work_end_mins(),
+            workdays: default_workdays(),
+            lunch_break_enabled: false,
+            lunch_start_mins: default_lunch_start_mins(),
+            lunch_end_mins: default_lunch_end_mins(),
             appearance: AppearancePref::System,
         }
+    }
+}
+
+impl Settings {
+    /// Total active work minutes in Custom schedule mode (excluding optional lunch break).
+    pub fn custom_work_minutes(&self) -> u32 {
+        let base = u32::from(self.work_end_mins.saturating_sub(self.work_start_mins));
+        if !self.lunch_break_enabled {
+            return base;
+        }
+        let ov_start = self.lunch_start_mins.max(self.work_start_mins);
+        let ov_end = self.lunch_end_mins.min(self.work_end_mins);
+        let overlap = u32::from(ov_end.saturating_sub(ov_start));
+        base.saturating_sub(overlap)
+    }
+
+    /// Suggested water reminder interval (in minutes) to comfortably hit `daily_goal_ml` within custom work hours.
+    pub fn recommended_water_interval_mins(&self) -> Option<u32> {
+        let work_mins = self.custom_work_minutes();
+        if work_mins < 60 {
+            return None;
+        }
+        let cups = (self.daily_goal_ml + self.cup_ml.max(1) - 1) / self.cup_ml.max(1);
+        let raw = work_mins / cups.max(1);
+        // Round to nearest 5 minutes and clamp to sensible range [15, 120]
+        let rounded = ((raw + 2) / 5) * 5;
+        Some(rounded.clamp(15, 120))
     }
 }
 
@@ -328,6 +486,42 @@ struct PersistedTimers {
     paused_at_ts: Option<i64>,
     #[serde(default)]
     paused_until_ts: Option<i64>,
+    #[serde(default)]
+    schedule_override_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaySummary {
+    /// Local date formatted as YYYY-MM-DD.
+    pub date: String,
+    pub water_ml: u32,
+    pub water_goal_ml: u32,
+    pub stand_count: u32,
+    pub stand_goal: u32,
+}
+
+impl DaySummary {
+    pub fn water_done(&self) -> bool {
+        self.water_ml >= self.water_goal_ml.max(1)
+    }
+
+    pub fn stand_done(&self) -> bool {
+        self.stand_count >= self.stand_goal.max(1)
+    }
+
+    pub fn any_done(&self) -> bool {
+        self.water_done() || self.stand_done()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecentDayCell {
+    pub label: &'static str,
+    pub water_ratio: f32,
+    pub stand_ratio: f32,
+    pub water_done: bool,
+    pub stand_done: bool,
+    pub is_today: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,6 +530,8 @@ struct PersistedData {
     daily: DailyLog,
     #[serde(default)]
     timers: Option<PersistedTimers>,
+    #[serde(default)]
+    history: Vec<DaySummary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,6 +552,7 @@ pub enum TrayVisualKind {
 pub struct ReminderEngine {
     pub settings: Settings,
     pub daily: DailyLog,
+    pub history: Vec<DaySummary>,
     pub paused: bool,
     pub active_nudge: Option<ActiveNudge>,
 
@@ -371,6 +568,11 @@ pub struct ReminderEngine {
     break_until_ts: Option<i64>,
     paused_at_ts: Option<i64>,
     paused_until_ts: Option<i64>,
+    /// When equal to today's YYYY-MM-DD, temporarily bypasses quiet schedule hours ("今天临时开启").
+    schedule_override_date: Option<String>,
+    /// Runtime-only tracking for sleep/lid-close and user idle detection.
+    last_tick_ts: i64,
+    was_idle_away: bool,
 }
 
 fn now_ts() -> i64 {
@@ -381,10 +583,11 @@ impl ReminderEngine {
     pub fn load_or_default() -> Self {
         let now = now_ts();
         let today = Local::now().format("%Y-%m-%d").to_string();
-        let (settings, mut daily, timers) = Self::read_disk().unwrap_or_else(|| {
-            (Settings::default(), DailyLog::today(), None)
+        let (settings, mut daily, timers, mut history) = Self::read_disk().unwrap_or_else(|| {
+            (Settings::default(), DailyLog::today(), None, Vec::new())
         });
         if daily.date != today {
+            archive_day_summary(&mut history, &daily, &settings);
             daily = DailyLog::today();
         }
 
@@ -397,6 +600,7 @@ impl ReminderEngine {
             paused,
             paused_at_ts,
             paused_until_ts,
+            schedule_override_date,
         ) = match timers {
             Some(t) if t.date == today => {
                 let max_age = 8 * 3600;
@@ -414,7 +618,13 @@ impl ReminderEngine {
                 let s_sn = t.stand_snooze_until_ts.filter(|&u| u > now && u - now <= 3600);
                 let bu = t.break_until_ts.filter(|&u| u > now && u - now <= 3600);
                 let pa = if t.paused {
-                    Some(t.paused_at_ts.unwrap_or(now).min(now))
+                    Some(
+                        t.paused_at_ts
+                            .unwrap_or(now)
+                            .max(ws)
+                            .max(ss)
+                            .min(now),
+                    )
                 } else {
                     None
                 };
@@ -423,14 +633,16 @@ impl ReminderEngine {
                 } else {
                     None
                 };
-                (ws, ss, w_sn, s_sn, bu, t.paused, pa, pu)
+                let ov = t.schedule_override_date.filter(|d| d == &today);
+                (ws, ss, w_sn, s_sn, bu, t.paused, pa, pu, ov)
             }
-            _ => (now, now, None, None, None, false, None, None),
+            _ => (now, now, None, None, None, false, None, None, None),
         };
 
         Self {
             settings,
             daily,
+            history,
             paused,
             active_nudge: None,
             water_started_ts,
@@ -440,6 +652,9 @@ impl ReminderEngine {
             break_until_ts,
             paused_at_ts,
             paused_until_ts,
+            schedule_override_date,
+            last_tick_ts: now,
+            was_idle_away: false,
         }
     }
 
@@ -461,6 +676,7 @@ impl ReminderEngine {
         Self {
             settings,
             daily,
+            history: Vec::new(),
             paused: false,
             active_nudge: None,
             water_started_ts: now - (21 * 60 + 36),
@@ -470,6 +686,9 @@ impl ReminderEngine {
             break_until_ts: None,
             paused_at_ts: None,
             paused_until_ts: None,
+            schedule_override_date: None,
+            last_tick_ts: now,
+            was_idle_away: false,
         }
     }
 
@@ -515,11 +734,11 @@ impl ReminderEngine {
         }
     }
 
-    fn read_disk() -> Option<(Settings, DailyLog, Option<PersistedTimers>)> {
+    fn read_disk() -> Option<(Settings, DailyLog, Option<PersistedTimers>, Vec<DaySummary>)> {
         let path = Self::storage_path()?;
         let text = fs::read_to_string(path).ok()?;
         let data: PersistedData = serde_json::from_str(&text).ok()?;
-        Some((data.settings, data.daily, data.timers))
+        Some((data.settings, data.daily, data.timers, data.history))
     }
 
     pub fn save(&self) {
@@ -542,7 +761,9 @@ impl ReminderEngine {
                 paused: self.paused,
                 paused_at_ts: self.paused_at_ts,
                 paused_until_ts: self.paused_until_ts,
+                schedule_override_date: self.schedule_override_date.clone(),
             }),
+            history: self.history.clone(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&data) {
             let _ = fs::write(path, json);
@@ -553,12 +774,22 @@ impl ReminderEngine {
         let today = Local::now().format("%Y-%m-%d").to_string();
         if self.daily.date != today {
             let now = now_ts();
+            archive_day_summary(&mut self.history, &self.daily, &self.settings);
             self.daily = DailyLog::today();
             self.water_started_ts = now;
             self.stand_started_ts = now;
             self.water_snooze_until_ts = None;
             self.stand_snooze_until_ts = None;
             self.break_until_ts = None;
+            // Keep paused_at_ts aligned with the new day's reset timestamps so resuming later
+            // starts fresh at the full interval instead of shifting started_ts into the future.
+            if self.paused {
+                self.paused_at_ts = Some(now);
+            }
+            // Temporary same-day schedule override expires automatically at 00:00.
+            if self.schedule_override_date.as_deref() != Some(today.as_str()) {
+                self.schedule_override_date = None;
+            }
             self.save();
         }
     }
@@ -609,6 +840,82 @@ impl ReminderEngine {
     pub fn stand_goal_ratio(&self) -> f32 {
         let goal = self.settings.daily_stand_goal.max(1) as f32;
         (self.daily.stand_count as f32 / goal).clamp(0.0, 1.0)
+    }
+
+    /// Returns the last 7 calendar days ending with today (live-synced with `self.daily`).
+    pub fn recent_7_days(&self) -> Vec<RecentDayCell> {
+        let today = NaiveDate::parse_from_str(&self.daily.date, "%Y-%m-%d")
+            .unwrap_or_else(|_| Local::now().date_naive());
+        let weekday_names = ["一", "二", "三", "四", "五", "六", "日"];
+        let mut out = Vec::with_capacity(7);
+        for offset in (0..7).rev() {
+            let d = today - ChronoDuration::days(offset);
+            let date_str = d.format("%Y-%m-%d").to_string();
+            let is_today = offset == 0;
+            let label = if is_today {
+                "今"
+            } else {
+                weekday_names[d.weekday().num_days_from_monday() as usize]
+            };
+            if is_today {
+                let water_ratio = self.water_goal_ratio();
+                let stand_ratio = self.stand_goal_ratio();
+                out.push(RecentDayCell {
+                    label,
+                    water_ratio,
+                    stand_ratio,
+                    water_done: self.is_water_goal_reached(),
+                    stand_done: self.is_stand_goal_reached(),
+                    is_today: true,
+                });
+            } else if let Some(h) = self.history.iter().find(|h| h.date == date_str) {
+                let water_ratio = (h.water_ml as f32 / h.water_goal_ml.max(1) as f32).clamp(0.0, 1.0);
+                let stand_ratio = (h.stand_count as f32 / h.stand_goal.max(1) as f32).clamp(0.0, 1.0);
+                out.push(RecentDayCell {
+                    label,
+                    water_ratio,
+                    stand_ratio,
+                    water_done: h.water_done(),
+                    stand_done: h.stand_done(),
+                    is_today: false,
+                });
+            } else {
+                out.push(RecentDayCell {
+                    label,
+                    water_ratio: 0.0,
+                    stand_ratio: 0.0,
+                    water_done: false,
+                    stand_done: false,
+                    is_today: false,
+                });
+            }
+        }
+        out
+    }
+
+    /// Consecutive days with at least one goal (water or stand) reached.
+    /// If today isn't completed yet, counts the active streak through yesterday so it doesn't drop mid-day.
+    pub fn active_streak_days(&self) -> u32 {
+        let today = NaiveDate::parse_from_str(&self.daily.date, "%Y-%m-%d")
+            .unwrap_or_else(|_| Local::now().date_naive());
+        let today_done = self.is_water_goal_reached() || self.is_stand_goal_reached();
+        let mut streak = if today_done { 1 } else { 0 };
+        let mut day = today - ChronoDuration::days(1);
+        for _ in 0..30 {
+            let date_str = day.format("%Y-%m-%d").to_string();
+            let done = self
+                .history
+                .iter()
+                .find(|h| h.date == date_str)
+                .is_some_and(DaySummary::any_done);
+            if done {
+                streak += 1;
+                day -= ChronoDuration::days(1);
+            } else {
+                break;
+            }
+        }
+        streak
     }
 
     pub fn record_water(&mut self, ml: u32) {
@@ -677,6 +984,7 @@ impl ReminderEngine {
     }
 
     pub fn undo_last_water(&mut self) -> Option<u32> {
+        let was_goal_stopped = self.is_water_goal_stopped();
         if let Some(pos) = self
             .daily
             .events
@@ -686,10 +994,122 @@ impl ReminderEngine {
             let removed = self.daily.events.remove(pos);
             self.daily.water_ml = self.daily.water_ml.saturating_sub(removed.value);
             self.daily.water_cups = self.daily.water_cups.saturating_sub(1);
+            if was_goal_stopped && !self.is_water_goal_stopped() {
+                self.reset_water_timer();
+            }
             self.save();
             return Some(removed.value);
         }
         None
+    }
+
+    pub fn is_water_goal_reached(&self) -> bool {
+        self.daily.water_ml >= self.settings.daily_goal_ml
+    }
+
+    pub fn is_stand_goal_reached(&self) -> bool {
+        self.daily.stand_count >= self.settings.daily_stand_goal
+    }
+
+    pub fn is_water_goal_stopped(&self) -> bool {
+        self.settings.water_enabled
+            && self.settings.stop_when_goal_reached
+            && self.is_water_goal_reached()
+    }
+
+    pub fn is_stand_goal_stopped(&self) -> bool {
+        self.settings.stand_enabled
+            && self.settings.stop_when_goal_reached
+            && self.is_stand_goal_reached()
+    }
+
+    pub fn is_water_timer_active(&self) -> bool {
+        self.settings.water_enabled && !self.is_water_goal_stopped()
+    }
+
+    pub fn is_stand_timer_active(&self) -> bool {
+        self.settings.stand_enabled && !self.is_stand_goal_stopped()
+    }
+
+    pub fn is_schedule_overridden_today(&self) -> bool {
+        self.schedule_override_date.as_deref() == Some(self.daily.date.as_str())
+    }
+
+    /// Evaluates the schedule status at a given weekday (`0 = Mon .. 6 = Sun`) and `minute_of_day` (`0..1440`).
+    pub fn schedule_status_at(&self, weekday_mon0: usize, minute_of_day: u16) -> ScheduleStatus {
+        if self.is_schedule_overridden_today() {
+            return ScheduleStatus::Active;
+        }
+        self.base_schedule_status_at(weekday_mon0, minute_of_day)
+    }
+
+    /// Evaluates schedule status without considering today's temporary override.
+    pub fn base_schedule_status_at(
+        &self,
+        weekday_mon0: usize,
+        minute_of_day: u16,
+    ) -> ScheduleStatus {
+        match self.settings.schedule_mode {
+            ScheduleMode::AlwaysOn => ScheduleStatus::Active,
+            ScheduleMode::Auto => {
+                // 00:00–08:00: automatic nighttime sleep; 08:00–24:00: active.
+                if minute_of_day < 8 * 60 {
+                    ScheduleStatus::NightSleep
+                } else {
+                    ScheduleStatus::Active
+                }
+            }
+            ScheduleMode::Custom => {
+                if !self.settings.workdays[weekday_mon0.min(6)] {
+                    return ScheduleStatus::RestDay;
+                }
+                if minute_of_day < self.settings.work_start_mins {
+                    return ScheduleStatus::BeforeWork;
+                }
+                if minute_of_day >= self.settings.work_end_mins {
+                    return ScheduleStatus::AfterWork;
+                }
+                if self.settings.lunch_break_enabled
+                    && minute_of_day >= self.settings.lunch_start_mins
+                    && minute_of_day < self.settings.lunch_end_mins
+                {
+                    return ScheduleStatus::LunchBreak;
+                }
+                ScheduleStatus::Active
+            }
+        }
+    }
+
+    pub fn schedule_status(&self) -> ScheduleStatus {
+        let now_local = Local::now();
+        let weekday_mon0 = now_local.weekday().num_days_from_monday() as usize;
+        let minute_of_day = (now_local.hour() * 60 + now_local.minute()) as u16;
+        self.schedule_status_at(weekday_mon0, minute_of_day)
+    }
+
+    pub fn base_schedule_status(&self) -> ScheduleStatus {
+        let now_local = Local::now();
+        let weekday_mon0 = now_local.weekday().num_days_from_monday() as usize;
+        let minute_of_day = (now_local.hour() * 60 + now_local.minute()) as u16;
+        self.base_schedule_status_at(weekday_mon0, minute_of_day)
+    }
+
+    pub fn is_schedule_active(&self) -> bool {
+        self.schedule_status().is_active()
+    }
+
+    /// Toggles temporary same-day override ("今天临时开启") during quiet schedule hours.
+    pub fn toggle_schedule_override_today(&mut self) {
+        self.ensure_today();
+        if self.is_schedule_overridden_today() {
+            self.schedule_override_date = None;
+            self.active_nudge = None;
+        } else {
+            self.schedule_override_date = Some(self.daily.date.clone());
+            self.reset_water_timer();
+            self.reset_stand_timer();
+        }
+        self.save();
     }
 
     pub fn reset_water_timer(&mut self) {
@@ -761,8 +1181,10 @@ impl ReminderEngine {
             let now = now_ts();
             if let Some(paused_at) = self.paused_at_ts.take() {
                 let delta = (now - paused_at).max(0);
-                self.water_started_ts += delta;
-                self.stand_started_ts += delta;
+                // Clamp started_ts to `now` so a timer can never be pushed into the future
+                // (e.g. if a day rollover or clock change occurred while paused).
+                self.water_started_ts = (self.water_started_ts + delta).min(now);
+                self.stand_started_ts = (self.stand_started_ts + delta).min(now);
                 if let Some(s) = &mut self.water_snooze_until_ts {
                     *s += delta;
                 }
@@ -781,12 +1203,58 @@ impl ReminderEngine {
         self.save();
     }
 
+    /// Handles user idle / screen lock / laptop sleep detection so returning to the desk
+    /// after >= 5 minutes away automatically resets the sitting timer.
+    pub fn observe_idle(&mut self, idle_secs: Option<u64>, now: i64) {
+        const IDLE_AWAY_SECS: i64 = 5 * 60;
+        let wall_gap = (now - self.last_tick_ts).max(0);
+        self.last_tick_ts = now;
+
+        if !self.settings.idle_reset_stand
+            || self.paused
+            || !self.is_schedule_active()
+            || self.is_on_break()
+        {
+            self.was_idle_away = false;
+            return;
+        }
+
+        // Laptop sleep / screen lock wall-clock jump >= 5 minutes
+        if wall_gap >= IDLE_AWAY_SECS {
+            self.was_idle_away = false;
+            self.stand_started_ts = now;
+            self.stand_snooze_until_ts = None;
+            if self.active_nudge == Some(ActiveNudge::Stand) {
+                self.active_nudge = None;
+            }
+            self.save();
+            return;
+        }
+
+        if let Some(secs) = idle_secs {
+            if secs >= IDLE_AWAY_SECS as u64 {
+                self.was_idle_away = true;
+                self.stand_started_ts = now;
+                self.stand_snooze_until_ts = None;
+                if self.active_nudge == Some(ActiveNudge::Stand) {
+                    self.active_nudge = None;
+                }
+            } else if self.was_idle_away {
+                self.was_idle_away = false;
+                self.stand_started_ts = now;
+                self.stand_snooze_until_ts = None;
+                self.save();
+            }
+        }
+    }
+
     /// Checks timers once per second; returns `Some(ActiveNudge)` if a new reminder just fired.
     /// Pass `defer_new_nudges = true` while the user is actively editing Settings so typing a temporary
     /// small number (e.g. clearing `45` -> `10`) doesn't fire a spurious reminder mid-edit.
     pub fn tick(&mut self, defer_new_nudges: bool) -> Option<ActiveNudge> {
         self.ensure_today();
         let now = now_ts();
+        self.observe_idle(crate::macos::system_idle_seconds(), now);
 
         if let Some(until) = self.break_until_ts {
             if now >= until {
@@ -806,16 +1274,27 @@ impl ReminderEngine {
             return None;
         }
 
+        if !self.is_schedule_active() {
+            // Keep timers parked at `now` throughout quiet schedule hours so resuming at
+            // work_start / 08:00 / after lunch starts fresh instead of firing immediately.
+            self.water_started_ts = now;
+            self.stand_started_ts = now;
+            self.water_snooze_until_ts = None;
+            self.stand_snooze_until_ts = None;
+            self.active_nudge = None;
+            return None;
+        }
+
         if defer_new_nudges || self.active_nudge.is_some() {
             return None;
         }
 
-        if self.settings.water_enabled && now >= self.water_due_ts() {
+        if self.is_water_timer_active() && now >= self.water_due_ts() {
             self.active_nudge = Some(ActiveNudge::Water);
             return Some(ActiveNudge::Water);
         }
 
-        if self.settings.stand_enabled && now >= self.stand_due_ts() {
+        if self.is_stand_timer_active() && now >= self.stand_due_ts() {
             self.active_nudge = Some(ActiveNudge::Stand);
             return Some(ActiveNudge::Stand);
         }
@@ -828,7 +1307,7 @@ impl ReminderEngine {
         if self.is_on_break() {
             return TrayVisualKind::Stand;
         }
-        if self.paused {
+        if self.paused || !self.is_schedule_active() {
             return TrayVisualKind::Paused;
         }
         if let Some(nudge) = self.active_nudge {
@@ -837,7 +1316,7 @@ impl ReminderEngine {
                 ActiveNudge::Stand | ActiveNudge::BreakDone => TrayVisualKind::Stand,
             };
         }
-        match (self.settings.water_enabled, self.settings.stand_enabled) {
+        match (self.is_water_timer_active(), self.is_stand_timer_active()) {
             (true, true) => {
                 if self.water_remaining() <= self.stand_remaining() {
                     TrayVisualKind::Water
@@ -847,7 +1326,15 @@ impl ReminderEngine {
             }
             (true, false) => TrayVisualKind::Water,
             (false, true) => TrayVisualKind::Stand,
-            (false, false) => TrayVisualKind::Paused,
+            (false, false) => {
+                if self.is_water_goal_stopped() {
+                    TrayVisualKind::Water
+                } else if self.is_stand_goal_stopped() {
+                    TrayVisualKind::Stand
+                } else {
+                    TrayVisualKind::Paused
+                }
+            }
         }
     }
 
@@ -859,6 +1346,10 @@ impl ReminderEngine {
         if self.paused {
             return "已暂停".to_string();
         }
+        let sched = self.schedule_status();
+        if !sched.is_active() {
+            return sched.short_label().to_string();
+        }
         if let Some(nudge) = self.active_nudge {
             return match nudge {
                 ActiveNudge::Water => "该喝水".to_string(),
@@ -867,10 +1358,10 @@ impl ReminderEngine {
             };
         }
         let mut next: Option<Duration> = None;
-        if self.settings.water_enabled {
+        if self.is_water_timer_active() {
             next = Some(self.water_remaining());
         }
-        if self.settings.stand_enabled {
+        if self.is_stand_timer_active() {
             let s = self.stand_remaining();
             next = Some(match next {
                 Some(w) => w.min(s),
@@ -887,8 +1378,37 @@ impl ReminderEngine {
                     format!("{mins}m")
                 }
             }
-            None => String::new(),
+            None => {
+                if self.is_water_goal_stopped() || self.is_stand_goal_stopped() {
+                    "已达标".to_string()
+                } else {
+                    String::new()
+                }
+            }
         }
+    }
+}
+
+fn archive_day_summary(history: &mut Vec<DaySummary>, daily: &DailyLog, settings: &Settings) {
+    if daily.water_ml == 0 && daily.stand_count == 0 {
+        return;
+    }
+    let summary = DaySummary {
+        date: daily.date.clone(),
+        water_ml: daily.water_ml,
+        water_goal_ml: settings.daily_goal_ml,
+        stand_count: daily.stand_count,
+        stand_goal: settings.daily_stand_goal,
+    };
+    if let Some(existing) = history.iter_mut().find(|h| h.date == daily.date) {
+        *existing = summary;
+    } else {
+        history.push(summary);
+    }
+    history.sort_by(|a, b| a.date.cmp(&b.date));
+    if history.len() > 30 {
+        let excess = history.len() - 30;
+        history.drain(0..excess);
     }
 }
 
@@ -897,4 +1417,183 @@ pub fn format_countdown(dur: Duration) -> String {
     let m = secs / 60;
     let s = secs % 60;
     format!("{m:02}:{s:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_engine() -> ReminderEngine {
+        let now = now_ts();
+        let mut settings = Settings::default();
+        settings.schedule_mode = ScheduleMode::AlwaysOn;
+        ReminderEngine {
+            settings,
+            daily: DailyLog::today(),
+            history: Vec::new(),
+            paused: false,
+            active_nudge: None,
+            water_started_ts: now,
+            stand_started_ts: now,
+            water_snooze_until_ts: None,
+            stand_snooze_until_ts: None,
+            break_until_ts: None,
+            paused_at_ts: None,
+            paused_until_ts: None,
+            schedule_override_date: None,
+            last_tick_ts: now,
+            was_idle_away: false,
+        }
+    }
+
+    #[test]
+    fn resume_after_cross_day_pause_never_exceeds_interval() {
+        let now = now_ts();
+        let mut engine = test_engine();
+        // Simulate pausing last night (10 hours ago) before midnight rollover.
+        engine.daily.date = "2000-01-01".to_string();
+        engine.paused = true;
+        engine.paused_at_ts = Some(now - 10 * 3600);
+        engine.water_started_ts = now - 10 * 3600 - 600;
+        engine.stand_started_ts = now - 10 * 3600 - 600;
+
+        // Midnight rollover while still paused, then user clicks Resume in the morning.
+        engine.ensure_today();
+        engine.resume();
+
+        let max_water = u64::from(engine.settings.water_interval_mins) * 60;
+        let max_stand = u64::from(engine.settings.stand_interval_mins) * 60;
+        assert!(engine.water_remaining().as_secs() <= max_water);
+        assert!(engine.stand_remaining().as_secs() <= max_stand);
+        assert!(engine.water_remaining().as_secs() >= max_water - 2);
+        assert!(engine.stand_remaining().as_secs() >= max_stand - 2);
+    }
+
+    #[test]
+    fn resume_clamps_started_ts_even_if_paused_at_predates_started_ts() {
+        let now = now_ts();
+        let mut engine = test_engine();
+        engine.paused = true;
+        engine.paused_at_ts = Some(now - 3600);
+        engine.water_started_ts = now - 1000;
+        engine.stand_started_ts = now - 1000;
+
+        engine.resume();
+
+        let max_water = u64::from(engine.settings.water_interval_mins) * 60;
+        let max_stand = u64::from(engine.settings.stand_interval_mins) * 60;
+        assert!(engine.water_remaining().as_secs() <= max_water);
+        assert!(engine.stand_remaining().as_secs() <= max_stand);
+    }
+
+    #[test]
+    fn goal_reached_stops_only_completed_timer_when_enabled() {
+        let mut engine = test_engine();
+        engine.settings.stop_when_goal_reached = true;
+        engine.daily.water_ml = engine.settings.daily_goal_ml;
+
+        assert!(engine.is_water_goal_stopped());
+        assert!(!engine.is_water_timer_active());
+        assert!(engine.is_stand_timer_active());
+        assert_ne!(engine.tray_title(), "已达标");
+
+        engine.daily.stand_count = engine.settings.daily_stand_goal;
+        assert!(engine.is_stand_goal_stopped());
+        assert!(!engine.is_stand_timer_active());
+        assert_eq!(engine.tray_title(), "已达标");
+
+        engine.settings.stop_when_goal_reached = false;
+        assert!(engine.is_water_timer_active());
+        assert!(engine.is_stand_timer_active());
+    }
+
+    #[test]
+    fn auto_schedule_stops_at_midnight_and_resumes_at_eight() {
+        let mut engine = test_engine();
+        engine.settings.schedule_mode = ScheduleMode::Auto;
+
+        assert_eq!(engine.schedule_status_at(0, 0), ScheduleStatus::NightSleep);
+        assert_eq!(engine.schedule_status_at(0, 7 * 60 + 59), ScheduleStatus::NightSleep);
+        assert_eq!(engine.schedule_status_at(0, 8 * 60), ScheduleStatus::Active);
+        assert_eq!(engine.schedule_status_at(6, 23 * 60 + 59), ScheduleStatus::Active);
+    }
+
+    #[test]
+    fn custom_schedule_respects_workdays_hours_lunch_and_override() {
+        let mut engine = test_engine();
+        engine.settings.schedule_mode = ScheduleMode::Custom;
+        engine.settings.work_start_mins = 9 * 60;
+        engine.settings.work_end_mins = 18 * 60 + 30;
+        engine.settings.workdays = [true, true, true, true, true, false, false];
+        engine.settings.lunch_break_enabled = true;
+        engine.settings.lunch_start_mins = 12 * 60;
+        engine.settings.lunch_end_mins = 13 * 60 + 30;
+
+        // Monday before work, during work, lunch break, after work
+        assert_eq!(engine.schedule_status_at(0, 8 * 60 + 30), ScheduleStatus::BeforeWork);
+        assert_eq!(engine.schedule_status_at(0, 10 * 60), ScheduleStatus::Active);
+        assert_eq!(engine.schedule_status_at(0, 12 * 60 + 15), ScheduleStatus::LunchBreak);
+        assert_eq!(engine.schedule_status_at(0, 19 * 60), ScheduleStatus::AfterWork);
+        // Saturday (weekday 5) is a rest day
+        assert_eq!(engine.schedule_status_at(5, 10 * 60), ScheduleStatus::RestDay);
+
+        // Temporary same-day override makes even Saturday active
+        engine.schedule_override_date = Some(engine.daily.date.clone());
+        assert_eq!(engine.schedule_status_at(5, 10 * 60), ScheduleStatus::Active);
+    }
+
+    #[test]
+    fn idle_away_resets_stand_timer_without_spurious_nudge() {
+        let now = now_ts();
+        let mut engine = test_engine();
+        engine.settings.idle_reset_stand = true;
+        // Simulate sitting for 40 minutes already
+        engine.stand_started_ts = now - 40 * 60;
+        engine.last_tick_ts = now - 1;
+
+        // User has been idle for 6 minutes (360s)
+        engine.observe_idle(Some(360), now);
+        assert!(engine.was_idle_away);
+        assert_eq!(engine.stand_started_ts, now);
+
+        // User returns and moves mouse (idle = 0s)
+        engine.observe_idle(Some(0), now + 2);
+        assert!(!engine.was_idle_away);
+        assert_eq!(engine.stand_started_ts, now + 2);
+    }
+
+    #[test]
+    fn recent_7_days_and_streak_track_history_and_today() {
+        let mut engine = test_engine();
+        let today = NaiveDate::parse_from_str(&engine.daily.date, "%Y-%m-%d").unwrap();
+        let d1 = (today - ChronoDuration::days(1)).format("%Y-%m-%d").to_string();
+        let d2 = (today - ChronoDuration::days(2)).format("%Y-%m-%d").to_string();
+        engine.history.push(DaySummary {
+            date: d2,
+            water_ml: 1800,
+            water_goal_ml: 1800,
+            stand_count: 6,
+            stand_goal: 8,
+        });
+        engine.history.push(DaySummary {
+            date: d1,
+            water_ml: 1200,
+            water_goal_ml: 1800,
+            stand_count: 8,
+            stand_goal: 8,
+        });
+        // Before finishing today, streak reflects 2 consecutive completed days
+        assert_eq!(engine.active_streak_days(), 2);
+
+        // Once today reaches water goal, streak becomes 3
+        engine.daily.water_ml = engine.settings.daily_goal_ml;
+        assert_eq!(engine.active_streak_days(), 3);
+
+        let days = engine.recent_7_days();
+        assert_eq!(days.len(), 7);
+        assert!(days[6].is_today);
+        assert!(days[6].water_done);
+        assert!(days[5].stand_done);
+        assert!(days[4].water_done);
+    }
 }

@@ -32,6 +32,7 @@ pub struct TrayController {
     tray: TrayIcon,
     pause_item: MenuItem,
     paused_icon: TrayIconImage,
+    paused_is_template: bool,
     cup_icons: [Option<TrayIconImage>; 4],
     cat_icons: [[Option<TrayIconImage>; 3]; 7],
     last_title: String,
@@ -79,8 +80,19 @@ impl TrayController {
         let _ = menu.append(&settings_item);
         let _ = menu.append(&quit_item);
 
-        let (rgba, w, h) = tray_template_rgba();
-        let paused_icon = TrayIconImage::from_rgba(rgba, w, h).map_err(|e| e.to_string())?;
+        let (paused_icon, paused_is_template) = match assets
+            .tray_paused
+            .as_ref()
+            .and_then(bitmap_to_tray_icon)
+        {
+            Some(icon) => (icon, false),
+            None => {
+                let (rgba, w, h) = tray_template_rgba();
+                let fallback =
+                    TrayIconImage::from_rgba(rgba, w, h).map_err(|e| e.to_string())?;
+                (fallback, true)
+            }
+        };
         let cup_icons = [
             assets.tray_cups[0].as_ref().and_then(bitmap_to_tray_icon),
             assets.tray_cups[1].as_ref().and_then(bitmap_to_tray_icon),
@@ -103,6 +115,7 @@ impl TrayController {
             &cup_icons,
             &cat_icons[initial_breed.index()],
             &paused_icon,
+            paused_is_template,
         );
 
         let mut builder = TrayIconBuilder::new()
@@ -180,6 +193,7 @@ impl TrayController {
             tray,
             pause_item,
             paused_icon,
+            paused_is_template,
             cup_icons,
             cat_icons,
             last_title: initial_title.to_string(),
@@ -209,6 +223,7 @@ impl TrayController {
                 &self.cup_icons,
                 &self.cat_icons[breed.index()],
                 &self.paused_icon,
+                self.paused_is_template,
             );
             #[cfg(target_os = "macos")]
             {
@@ -247,6 +262,7 @@ fn build_dynamic_icon(
     cup_icons: &[Option<TrayIconImage>; 4],
     cat_icons: &[Option<TrayIconImage>; 3],
     paused_icon: &TrayIconImage,
+    paused_is_template: bool,
 ) -> (TrayIconImage, bool) {
     let progress = bucket as f32 / 16.0;
     match visual {
@@ -267,7 +283,7 @@ fn build_dynamic_icon(
             let (rgba, w, h) = render_tray_water_rgba(progress);
             match TrayIconImage::from_rgba(rgba, w, h) {
                 Ok(img) => (img, false),
-                Err(_) => (paused_icon.clone(), true),
+                Err(_) => (paused_icon.clone(), paused_is_template),
             }
         }
         TrayVisualKind::Stand => {
@@ -285,10 +301,10 @@ fn build_dynamic_icon(
             let (rgba, w, h) = render_tray_stand_rgba(progress);
             match TrayIconImage::from_rgba(rgba, w, h) {
                 Ok(img) => (img, false),
-                Err(_) => (paused_icon.clone(), true),
+                Err(_) => (paused_icon.clone(), paused_is_template),
             }
         }
-        TrayVisualKind::Paused => (paused_icon.clone(), true),
+        TrayVisualKind::Paused => (paused_icon.clone(), paused_is_template),
     }
 }
 

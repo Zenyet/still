@@ -28,6 +28,7 @@ pub struct AppAssets {
     pub stand_nudge: Option<Bitmap>,
     pub cups: [CupAssetSet; 4],
     pub tray_cups: [Option<Bitmap>; 4],
+    pub tray_paused: Option<Bitmap>,
     pub cup_pour: Option<Bitmap>,
     pub cats: [CatAssetSet; 7],
 }
@@ -97,6 +98,7 @@ impl AppAssets {
             stand_nudge: load_png("stand_nudge.png", Some(38.0)),
             cups,
             tray_cups,
+            tray_paused: load_png("tray_paused.png", None),
             cup_pour: load_png("cup_pour.png", None),
             cats,
         }
